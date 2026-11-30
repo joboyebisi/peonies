@@ -1,0 +1,11 @@
+node_modules
+.git
+.agents
+apps/android
+apps/web/.next
+packages/contracts/dist
+firebase/functions/lib
+firebase-debug*.log
+*.local
+.env
+.env.*

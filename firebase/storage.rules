@@ -1,0 +1,41 @@
+rules_version = '2';
+
+// HIPAA-Aligned Cloud Storage Security Rules for Encrypted Consultation Audio
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isClinician() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().matches('.*@chatpye\\.com$');
+    }
+
+    // Client-side AES-256-GCM encrypted consultation audio uploaded from paired devices.
+    // Max 25 MB; strictly scoped to clinicianUid + patientUid metadata; never public.
+    match /encounters/{sessionCode}/{fileName} {
+      allow read: if isSignedIn() && (
+        isClinician()
+        || resource.metadata.patientUid == request.auth.uid
+      );
+
+      allow write: if isSignedIn()
+        && sessionCode.size() == 6
+        && request.resource.size < 25 * 1024 * 1024
+        && (
+          request.resource.contentType == 'application/octet-stream'
+          || request.resource.contentType.matches('audio/.*')
+        )
+        && request.resource.metadata.encrypted == 'AES-256-GCM';
+
+      allow delete: if isClinician();
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

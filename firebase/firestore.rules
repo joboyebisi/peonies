@@ -1,0 +1,198 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // Strict Clinician RBAC: ONLY verified @chatpye.com accounts (or explicit custom clinician claim)
+    function isClinician() {
+      return isSignedIn()
+        && (
+          (request.auth.token.email is string
+            && request.auth.token.email.lower().matches('.*@chatpye\\.com$'))
+          || request.auth.token.role == 'clinician'
+        );
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isLinkedClinician(patientUid) {
+      return isClinician()
+        && exists(/databases/$(database)/documents/clinicianPatientLinks/$(request.auth.uid + '_' + patientUid));
+    }
+
+    function validText(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // ── Clinician <-> Patient Explicit Binding (Zero Cross-Patient Leakage) ─
+    match /clinicianPatientLinks/{linkId} {
+      allow read: if isSignedIn() && (
+        resource.data.clinicianUid == request.auth.uid
+        || resource.data.patientUid == request.auth.uid
+      );
+      allow create, update: if isSignedIn() && (
+        (isClinician() && request.resource.data.clinicianUid == request.auth.uid)
+        || request.resource.data.patientUid == request.auth.uid
+      ) && linkId == request.resource.data.clinicianUid + '_' + request.resource.data.patientUid;
+      allow delete: if isClinician() && resource.data.clinicianUid == request.auth.uid;
+    }
+
+    // ── Live Device Presence (Enables 1-Click Clinician -> Mobile/WearOS Pair)
+    match /devicePresence/{uid} {
+      allow read: if isOwner(uid) || isClinician();
+      allow create, update: if isOwner(uid)
+        && request.resource.data.uid == request.auth.uid
+        && validText(request.resource.data.deviceType, 24);
+      allow delete: if isOwner(uid);
+    }
+
+    // ── User Profiles & Patient-Owned Subcollections ────────────────────────
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isLinkedClinician(uid);
+      allow create, update: if isOwner(uid)
+        && (!request.resource.data.keys().hasAny(['displayName']) || validText(request.resource.data.displayName, 120));
+      allow delete: if false;
+
+      // Clinician's private patient intake roster (strictly clinician-owned)
+      match /patients/{patientId} {
+        allow read, write: if isOwner(uid) && isClinician();
+      }
+
+      match /medications/{medId} {
+        allow read, write: if isOwner(uid);
+      }
+
+      match /adherenceLogs/{logId} {
+        allow read: if isOwner(uid) || isLinkedClinician(uid);
+        allow create: if isOwner(uid)
+          && validText(request.resource.data.medId, 120)
+          && request.resource.data.status in ['TAKEN', 'SNOOZED', 'SKIPPED'];
+        allow update, delete: if false;
+      }
+
+      match /pharmacyChecks/{checkId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && validText(request.resource.data.verdict, 40)
+          && validText(request.resource.data.headline, 240);
+        allow update, delete: if false;
+      }
+
+      match /sideEffects/{logId} {
+        allow read: if isOwner(uid) || isLinkedClinician(uid);
+        allow create: if isOwner(uid)
+          && validText(request.resource.data.symptomText, 500)
+          && request.resource.data.severity in ['mild', 'moderate', 'severe'];
+        allow update, delete: if false;
+      }
+
+      match /vitalsSnapshots/{snapshotId} {
+        allow read: if isOwner(uid)
+          || (isClinician() && resource.data.sharedWithClinicianUid == request.auth.uid);
+        allow create, update: if isOwner(uid) && request.resource.data.metrics is map;
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // ── Live Multi-Device Pairing & Recording Sessions (Zero Raw PHI) ───────
+    match /liveSessions/{sessionCode} {
+      allow read: if isSignedIn() && sessionCode.size() == 6 && (
+        resource.data.clinicianUid == request.auth.uid
+        || resource.data.patientUid == request.auth.uid
+        || (resource.data.patientEmail is string
+            && request.auth.token.email is string
+            && resource.data.patientEmail.lower() == request.auth.token.email.lower())
+        || resource.data.patientUid == null
+      );
+
+      allow create: if isClinician()
+        && sessionCode.size() == 6
+        && request.resource.data.clinicianUid == request.auth.uid
+        && request.resource.data.status in ['IDLE', 'PAIRING', 'PAIRED', 'CONSENT_PENDING', 'RECORDING', 'AUDIO_SYNCED', 'PUBLISHED'];
+
+      allow update: if isSignedIn()
+        && sessionCode.size() == 6
+        && (
+          (isClinician() && resource.data.clinicianUid == request.auth.uid)
+          || resource.data.patientUid == request.auth.uid
+          || (resource.data.patientUid == null
+              && request.resource.data.patientUid == request.auth.uid
+              && request.resource.data.clinicianUid == resource.data.clinicianUid)
+        );
+
+      allow delete: if false;
+    }
+
+    // ── Clinician Encounters (Strictly @chatpye.com Clinician-Only; DRAFT gated)
+    match /encounters/{encounterId} {
+      allow read: if isClinician() && resource.data.clinicianUid == request.auth.uid;
+
+      allow create: if isClinician()
+        && request.resource.data.clinicianUid == request.auth.uid
+        && request.resource.data.status == 'DRAFT'
+        && request.resource.data.consent.piiFirewallActive == true
+        && (!request.resource.data.keys().hasAny(['scrubbedTranscript']) || validText(request.resource.data.scrubbedTranscript, 40000))
+        && !request.resource.data.keys().hasAny(['fhirBundle']);
+
+      allow update: if isClinician()
+        && resource.data.clinicianUid == request.auth.uid
+        && request.resource.data.clinicianUid == resource.data.clinicianUid
+        && request.resource.data.consent.piiFirewallActive == true
+        && (
+          (resource.data.status == 'DRAFT' && request.resource.data.status in ['DRAFT', 'CONFIRMED'])
+          || (resource.data.status == 'CONFIRMED' && request.resource.data.status in ['CONFIRMED', 'PUBLISHED'])
+        )
+        && (
+          request.resource.data.status != 'DRAFT'
+          || !request.resource.data.keys().hasAny(['fhirBundle'])
+        );
+
+      allow delete: if false;
+    }
+
+    // ── Patient Care Packages (Bound Strictly to patientUid & clinicianUid) ─
+    match /carePackages/{packageId} {
+      allow read: if isSignedIn() && (
+        (resource.data.patientUid == request.auth.uid && resource.data.status == 'PUBLISHED')
+        || (isClinician() && resource.data.clinicianUid == request.auth.uid)
+      );
+
+      allow create: if isSignedIn()
+        && request.resource.data.status == 'PUBLISHED'
+        && (!request.resource.data.keys().hasAny(['title']) || validText(request.resource.data.title, 200))
+        && (
+          (
+            isClinician()
+            && request.resource.data.clinicianUid == request.auth.uid
+            && request.resource.data.verificationState == 'CLINICIAN_VERIFIED'
+          )
+          || (
+            request.resource.data.patientUid == request.auth.uid
+            && request.resource.data.verificationState == 'PATIENT_CAPTURED'
+          )
+        );
+
+      allow update: if isClinician()
+        && resource.data.clinicianUid == request.auth.uid
+        && request.resource.data.verificationState == resource.data.verificationState;
+
+      allow delete: if false;
+    }
+
+    // ── HIPAA Append-Only Compliance Audit Log (Zero PHI) ───────────────────
+    match /auditEvents/{eventId} {
+      allow read: if isClinician() && resource.data.actorUid == request.auth.uid;
+      allow create: if isSignedIn()
+        && request.resource.data.actorUid == request.auth.uid
+        && validText(request.resource.data.action, 80);
+      allow update, delete: if false;
+    }
+  }
+}

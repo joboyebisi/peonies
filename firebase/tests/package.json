@@ -1,0 +1,14 @@
+{
+  "name": "@peonies/firebase-tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.0",
+    "firebase": "^12.5.0",
+    "vitest": "^3.2.4"
+  }
+}

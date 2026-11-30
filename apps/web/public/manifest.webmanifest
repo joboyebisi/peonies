@@ -1,0 +1,29 @@
+{
+  "name": "Peonies — Connected NHS Care Companion",
+  "short_name": "Peonies",
+  "description": "Hybrid AI clinician workstation and offline-first patient & Wear OS care companion.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#faf9f7",
+  "theme_color": "#0f766e",
+  "icons": [
+    {
+      "src": "/icons/peonies-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Clinician Workstation",
+      "short_name": "Clinician",
+      "url": "/clinician"
+    },
+    {
+      "name": "Patient Companion",
+      "short_name": "Companion",
+      "url": "/companion"
+    }
+  ]
+}

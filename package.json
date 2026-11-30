@@ -1,0 +1,21 @@
+{
+  "name": "peonies-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Peonies — Connected Visit, Wear OS & NHS Medication Safety Companion",
+  "license": "Apache-2.0",
+  "workspaces": [
+    "packages/*",
+    "apps/web",
+    "firebase/functions",
+    "firebase/tests"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace=@peonies/web run dev",
+    "build": "npm --workspace=@peonies/contracts run build && npm --workspace=@peonies/web run build",
+    "test": "npm --workspace=@peonies/contracts run test",
+    "test:rules": "npm --workspace=@peonies/firebase-tests run test",
+    "typecheck": "npm --workspace=@peonies/contracts run typecheck && npm --workspace=@peonies/web run typecheck",
+    "emulators": "firebase emulators:start --only auth,firestore,functions"
+  }
+}

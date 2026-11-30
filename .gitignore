@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js
+apps/web/.next/
+apps/web/out/
+apps/web/next-env.d.ts
+
+# TypeScript builds
+packages/*/dist/
+firebase/functions/lib/
+*.tsbuildinfo
+
+# Env & secrets
+.env
+.env*.local
+*.keystore
+*.jks
+google-services.json
+service-account*.json
+
+# Firebase
+.firebase/
+firebase-debug*.log
+firestore-debug*.log
+ui-debug.log
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/.idea/
+apps/android/local.properties
+apps/android/**/build/
+apps/android/*.iml
+
+# OS / IDE
+.DS_Store
+Thumbs.db
