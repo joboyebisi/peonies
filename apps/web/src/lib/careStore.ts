@@ -7,6 +7,7 @@ import type {
   ClinicalBookmark,
   SideEffectLog,
   SupportedLanguageCode,
+  VitalsSnapshot,
 } from "@peonies/contracts";
 import {
   collection,
@@ -75,6 +76,8 @@ export interface LiveConsultationSession {
   encryptedAudio?: EncryptedAudioRef | null;
   deviceTranscript?: string;
   publishedCarePackage?: CarePackage | null;
+  patientVitals?: VitalsSnapshot | null;
+  consentRecordedAt?: string | null;
   updatedAt: number;
 }
 
@@ -84,6 +87,8 @@ const KEYS = {
   carePackage: "peonies:activeCarePackage",
   adherence: "peonies:adherenceLogs",
   sideEffects: "peonies:sideEffects",
+  vitals: "peonies:vitalsSnapshot",
+  checkedQuestions: "peonies:checkedQuestions",
   sessionPrefix: "peonies:session:",
 };
 
@@ -550,4 +555,49 @@ export async function appendSideEffect(log: SideEffectLog): Promise<SideEffectLo
     }
   }
   return next;
+}
+
+export function loadVitalsSnapshot(): VitalsSnapshot | null {
+  if (typeof window === "undefined") return null;
+  const raw = localStorage.getItem(KEYS.vitals);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as VitalsSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveVitalsSnapshot(snapshot: VitalsSnapshot): Promise<VitalsSnapshot> {
+  if (typeof window !== "undefined") {
+    localStorage.setItem(KEYS.vitals, JSON.stringify(snapshot));
+    broadcast("VITALS_UPDATED");
+  }
+  const ctx = getSignedInUser();
+  if (ctx) {
+    try {
+      await setDoc(doc(ctx.services.db, "users", ctx.user.uid, "vitalsSnapshots", snapshot.id), snapshot, {
+        merge: true,
+      });
+    } catch {
+      // Offline cache preserved
+    }
+  }
+  return snapshot;
+}
+
+export function loadCheckedQuestions(): Record<number, boolean> {
+  if (typeof window === "undefined") return {};
+  const raw = localStorage.getItem(KEYS.checkedQuestions);
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw) as Record<number, boolean>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveCheckedQuestions(map: Record<number, boolean>): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(KEYS.checkedQuestions, JSON.stringify(map));
 }

@@ -247,6 +247,31 @@ export interface RedFlagAssessment {
   callNumber?: "999" | "111";
 }
 
+export interface ClinicalTermExplanation {
+  clinicalTerm: string;
+  plainMeaning: string;
+  source?: string;
+}
+
+export interface SourceCitation {
+  label: string;
+  type: "visit_summary" | "medication_list" | "clinic_letter" | "vitals" | "guideline";
+  excerpt?: string;
+}
+
+export interface VitalsAnomalyReport {
+  level: "NORMAL" | "TREND_REVIEW" | "URGENT_111" | "EMERGENCY_999";
+  alerts: string[];
+  summary: string;
+  callNumber?: "999" | "111";
+}
+
+export interface NonDiagnosticCheckResult {
+  blocked: boolean;
+  reason?: string;
+  safeBoundaryResponse?: string;
+}
+
 export interface FhirResource {
   resourceType: string;
   id: string;

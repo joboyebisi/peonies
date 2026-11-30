@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   applyOnDeviceSemanticRedactions,
+  assessNonDiagnosticBoundary,
   assessRedFlags,
+  assessVitalsAnomalies,
   buildConfirmedFhirBundle,
   buildDynamicClinicalExtraction,
   evaluateDoseSafety,
+  extractClinicalGlossary,
   extractMedicationsFromTranscript,
+  getClinicalGuidelineCitations,
   isValidNhsNumber,
   parseGs1DataMatrix,
   SAMPLE_CONSULTATION_TRANSCRIPT,
@@ -245,5 +249,48 @@ describe("Dynamic Clinical Extractor (Zero Stubs)", () => {
     expect(draft.title).toContain("Metformin");
     expect(draft.medicationsDraft).toHaveLength(1);
     expect(draft.soapDraft.evidenceLinks.length).toBeGreaterThan(0);
+  });
+
+  it("pairs original clinical terminology with plain-language explanations and NICE guidelines", () => {
+    const letter =
+      "Paroxysmal atrial fibrillation (CHA2DS2-VASc 3). Commence Apixaban 5mg BD, continue Metformin MR, arrange U&Es and avoid NSAIDs.";
+    const terms = extractClinicalGlossary(letter);
+    expect(terms.some((t) => t.clinicalTerm.includes("atrial fibrillation"))).toBe(true);
+    expect(terms.some((t) => t.clinicalTerm.includes("Modified-release"))).toBe(true);
+    expect(terms.some((t) => t.clinicalTerm.includes("U&Es"))).toBe(true);
+
+    const refs = getClinicalGuidelineCitations(letter);
+    expect(refs.some((r) => r.label.includes("NICE NG196"))).toBe(true);
+    expect(refs.some((r) => r.label.includes("NHS BNF"))).toBe(true);
+  });
+});
+
+describe("Non-Diagnostic Boundary & Biometric Anomaly Triage", () => {
+  it("blocks new diagnosis or unprescribed dose-change requests while allowing plan questions", () => {
+    const diag = assessNonDiagnosticBoundary("Can you diagnose me — do I have cancer?");
+    expect(diag.blocked).toBe(true);
+    expect(diag.safeBoundaryResponse).toContain("cannot diagnose");
+
+    const rx = assessNonDiagnosticBoundary("Can I double my dose of Ramipril tonight?");
+    expect(rx.blocked).toBe(true);
+
+    const safe = assessNonDiagnosticBoundary("What does my verified plan say about Ramipril?");
+    expect(safe.blocked).toBe(false);
+  });
+
+  it("escalates critical BP/SpO2 to 999 and surfaces notable resting HR/BP trends for review", () => {
+    const crisis = assessVitalsAnomalies({ avgSystolicMmHg: 186, avgDiastolicMmHg: 122, minSpo2Pct: 97 });
+    expect(crisis.level).toBe("EMERGENCY_999");
+    expect(crisis.callNumber).toBe("999");
+
+    const lowO2 = assessVitalsAnomalies({ minSpo2Pct: 89 });
+    expect(lowO2.level).toBe("EMERGENCY_999");
+
+    const trend = assessVitalsAnomalies(
+      { avgSystolicMmHg: 146, avgDiastolicMmHg: 92, restingHeartRateBpm: 84, minSpo2Pct: 97 },
+      { restingHeartRateBpm: 68 }
+    );
+    expect(trend.level).toBe("TREND_REVIEW");
+    expect(trend.alerts.length).toBe(2);
   });
 });

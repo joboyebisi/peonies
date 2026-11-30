@@ -2,19 +2,25 @@
 
 import {
   applyOnDeviceSemanticRedactions,
+  assessNonDiagnosticBoundary,
   assessRedFlags,
+  assessVitalsAnomalies,
   buildDynamicClinicalExtraction,
   detectPotentialPiiLeaks,
+  extractClinicalGlossary,
   extractMedicationsFromTranscript,
+  getClinicalGuidelineCitations,
   scrubPiiDeterministic,
   SUPPORTED_LANGUAGES,
   type CarePackage,
   type ClinicalBookmark,
+  type ClinicalTermExplanation,
   type InferenceSource,
   type MedicationInstruction,
   type PiiScrubResult,
   type RedFlagAssessment,
   type SoapDraft,
+  type SourceCitation,
   type SupportedLanguageCode,
   type VitalsSnapshot,
 } from "@peonies/contracts";
@@ -58,12 +64,21 @@ export interface SimplifiedLetterOutput {
   keyTakeaways: string[];
   translatedSummary: string;
   preVisitQuestions: string[];
+  clinicalTerms: ClinicalTermExplanation[];
+  citations: SourceCitation[];
   meta: HybridExecutionMeta;
+}
+
+export interface VoiceQaTurn {
+  question: string;
+  answer: string;
 }
 
 export interface VoiceQaOutput {
   redFlag: RedFlagAssessment;
   answer: string;
+  citations: SourceCitation[];
+  nonDiagnosticBoundaryTriggered?: boolean;
   meta: HybridExecutionMeta;
 }
 
@@ -157,6 +172,14 @@ const simplifiedLetterSchema = Schema.object({
     keyTakeaways: Schema.array({ items: Schema.string() }),
     translatedSummary: Schema.string(),
     preVisitQuestions: Schema.array({ items: Schema.string() }),
+    clinicalTerms: Schema.array({
+      items: Schema.object({
+        properties: {
+          clinicalTerm: Schema.string(),
+          plainMeaning: Schema.string(),
+        },
+      }),
+    }),
   },
 });
 
@@ -456,7 +479,84 @@ ${params.scrubbedTranscript}`;
 }
 
 /**
- * Hybrid NHS Letter Simplifier, Translator & 3 Vitals-Aware Questions Coach.
+ * Extracts readable text from an uploaded clinic letter, discharge summary, or lab report
+ * (.txt / .md / .csv locally; .pdf or image files via Firebase AI Logic multimodal Gemini).
+ */
+export async function extractClinicalDocumentText(file: File): Promise<{
+  text: string;
+  meta: HybridExecutionMeta;
+  error?: string;
+}> {
+  const started = performance.now();
+  const isPlainText =
+    file.type.startsWith("text/") || /\.(txt|md|csv|json)$/i.test(file.name);
+
+  if (isPlainText) {
+    const text = (await file.text()).trim();
+    return {
+      text,
+      meta: {
+        inferenceSource: "ON_DEVICE",
+        modelLabel: "Local document read",
+        latencyMs: Math.round(performance.now() - started),
+      },
+    };
+  }
+
+  const ai = getAiInstance();
+  if (ai && typeof navigator !== "undefined" && navigator.onLine) {
+    try {
+      const base64Data = await blobToBase64(file);
+      const model = getGenerativeModel(ai, {
+        mode: InferenceMode.ONLY_IN_CLOUD,
+        inCloudParams: { model: CLOUD_CLINICAL_MODEL },
+      });
+      const res = await model.generateContent([
+        "Extract the clinical text, lab values, diagnoses, and medication plan verbatim from this NHS letter or medical report so Peonies can scrub personal identifiers locally and simplify it. Return plain text only.",
+        {
+          inlineData: {
+            mimeType: file.type || "application/pdf",
+            data: base64Data,
+          },
+        },
+      ]);
+      return {
+        text: res.response.text().trim(),
+        meta: {
+          inferenceSource: "IN_CLOUD",
+          modelLabel: `${CLOUD_CLINICAL_MODEL} document`,
+          latencyMs: Math.round(performance.now() - started),
+        },
+      };
+    } catch (err) {
+      return {
+        text: "",
+        error:
+          err instanceof Error
+            ? `Document extraction needs Firebase AI Logic enabled (${err.message})`
+            : "Could not read PDF/image file",
+        meta: {
+          inferenceSource: "LOCAL_RULES",
+          modelLabel: "Document error",
+          latencyMs: Math.round(performance.now() - started),
+        },
+      };
+    }
+  }
+
+  return {
+    text: "",
+    error: "Upload a .txt file offline, or connect online to extract PDF/image reports.",
+    meta: {
+      inferenceSource: "LOCAL_RULES",
+      modelLabel: "Offline",
+      latencyMs: Math.round(performance.now() - started),
+    },
+  };
+}
+
+/**
+ * Hybrid NHS Letter Simplifier, Translator, Clinical Term Explainer & 3 Vitals-Aware Questions Coach.
  * Operates strictly on the provided letter text (zero hardcoded stub replies).
  */
 export async function simplifyAndTranslateLetter(params: {
@@ -469,6 +569,16 @@ export async function simplifyAndTranslateLetter(params: {
   const scrubbed = scrubPiiDeterministic(params.letterText);
   const langMeta =
     SUPPORTED_LANGUAGES.find((l) => l.code === params.targetLanguage) ?? SUPPORTED_LANGUAGES[0];
+
+  const deterministicTerms = extractClinicalGlossary(scrubbed.scrubbedText);
+  const guidelineCitations = getClinicalGuidelineCitations(scrubbed.scrubbedText);
+  const vitalsReport = params.vitals ? assessVitalsAnomalies(params.vitals.metrics) : null;
+
+  const baseCitations: SourceCitation[] = [
+    { label: "Uploaded / pasted clinic letter", type: "clinic_letter" },
+    ...(params.vitals ? [{ label: "Wearable vitals snapshot", type: "vitals" as const }] : []),
+    ...guidelineCitations,
+  ];
 
   const mode = params.strictOfflineOnly
     ? InferenceMode.ONLY_ON_DEVICE
@@ -493,7 +603,7 @@ export async function simplifyAndTranslateLetter(params: {
         },
       });
 
-      const prompt = `Simplify this UK NHS letter into plain everyday English, translate the summary into ${langMeta.label}, and write 3 concise questions for the doctor using recent vitals (${JSON.stringify(params.vitals?.metrics ?? {})}).
+      const prompt = `Simplify this UK NHS letter or lab report into plain everyday English, translate the summary into ${langMeta.label}, pair original clinical terms with plain meanings in clinicalTerms, and write 3 concise prioritized questions for the doctor using recent vitals (${JSON.stringify(params.vitals?.metrics ?? {})}${vitalsReport && vitalsReport.alerts.length > 0 ? `, flagged trends: ${vitalsReport.alerts.join("; ")}` : ""}). Strictly explain only what is in the document; never invent new diagnoses or unprescribed treatments.
 
 Letter:
 ${scrubbed.scrubbedText}`;
@@ -505,6 +615,30 @@ ${scrubbed.scrubbedText}`;
           ? "ON_DEVICE"
           : "IN_CLOUD";
 
+      const modelTerms: ClinicalTermExplanation[] = Array.isArray(parsed.clinicalTerms)
+        ? parsed.clinicalTerms
+            .filter(
+              (t: Record<string, unknown>) =>
+                typeof t?.clinicalTerm === "string" && typeof t?.plainMeaning === "string"
+            )
+            .map((t: Record<string, unknown>) => ({
+              clinicalTerm: String(t.clinicalTerm),
+              plainMeaning: String(t.plainMeaning),
+              source: "Clinic letter",
+            }))
+        : [];
+
+      const mergedTerms = [...modelTerms];
+      for (const dt of deterministicTerms) {
+        if (
+          !mergedTerms.some(
+            (m) => m.clinicalTerm.toLowerCase() === dt.clinicalTerm.toLowerCase()
+          )
+        ) {
+          mergedTerms.push(dt);
+        }
+      }
+
       return {
         plainSummary: String(parsed.plainSummary ?? ""),
         keyTakeaways: Array.isArray(parsed.keyTakeaways) ? parsed.keyTakeaways : [],
@@ -512,6 +646,8 @@ ${scrubbed.scrubbedText}`;
         preVisitQuestions: Array.isArray(parsed.preVisitQuestions)
           ? parsed.preVisitQuestions.slice(0, 3)
           : [],
+        clinicalTerms: mergedTerms.slice(0, 8),
+        citations: baseCitations,
         meta: {
           inferenceSource: src,
           modelLabel: src === "ON_DEVICE" ? "On-device Nano" : CLOUD_FALLBACK_MODEL,
@@ -529,6 +665,11 @@ ${scrubbed.scrubbedText}`;
     vitals: params.vitals,
   });
 
+  const questions = [...extracted.preVisitQuestions];
+  if (vitalsReport && vitalsReport.alerts.length > 0) {
+    questions[0] = `My wearable flagged "${vitalsReport.alerts[0]}" — does my current plan need adjusting?`;
+  }
+
   const plainSummary = extracted.patientSummaryDraft || scrubbed.scrubbedText.slice(0, 280);
   return {
     plainSummary,
@@ -537,7 +678,9 @@ ${scrubbed.scrubbedText}`;
       params.targetLanguage === "en"
         ? plainSummary
         : `[${langMeta.nativeLabel} — enable Gemini Nano or Firebase AI Logic for full translation] ${plainSummary}`,
-    preVisitQuestions: extracted.preVisitQuestions,
+    preVisitQuestions: questions.slice(0, 3),
+    clinicalTerms: deterministicTerms,
+    citations: baseCitations,
     meta: {
       inferenceSource: "ON_DEVICE",
       modelLabel: params.strictOfflineOnly ? "On-device local" : "Local parser",
@@ -547,13 +690,18 @@ ${scrubbed.scrubbedText}`;
 }
 
 /**
- * Grounded Voice Q&A strictly over the patient's REAL Care Package + NHS 999/111 guardrail FIRST.
+ * Grounded Multi-Turn Voice Q&A strictly over the patient's REAL Care Package, Clinic Letter & Vitals.
+ * Runs deterministic 999/111 emergency triage AND non-diagnostic boundary checks FIRST,
+ * and attaches explicit source citations to every answer.
  */
 export async function answerPatientVoiceQuestion(params: {
   question: string;
   carePackage: CarePackage;
   targetLanguage: SupportedLanguageCode;
   strictOfflineOnly: boolean;
+  letterText?: string;
+  vitals?: VitalsSnapshot | null;
+  history?: VoiceQaTurn[];
 }): Promise<VoiceQaOutput> {
   const started = performance.now();
 
@@ -562,6 +710,7 @@ export async function answerPatientVoiceQuestion(params: {
     return {
       redFlag,
       answer: `${redFlag.headline}. ${redFlag.actionGuidance}`,
+      citations: [{ label: "NHS 999 / 111 deterministic triage", type: "guideline" }],
       meta: {
         inferenceSource: "LOCAL_RULES",
         modelLabel: "NHS 999/111 guard",
@@ -569,6 +718,40 @@ export async function answerPatientVoiceQuestion(params: {
       },
     };
   }
+
+  const boundary = assessNonDiagnosticBoundary(params.question);
+  if (boundary.blocked && boundary.safeBoundaryResponse) {
+    return {
+      redFlag,
+      answer: boundary.safeBoundaryResponse,
+      nonDiagnosticBoundaryTriggered: true,
+      citations: [{ label: "Peonies non-diagnostic safety boundary", type: "guideline" }],
+      meta: {
+        inferenceSource: "LOCAL_RULES",
+        modelLabel: "Non-diagnostic guard",
+        latencyMs: Math.round(performance.now() - started),
+      },
+    };
+  }
+
+  const vitalsReport = params.vitals ? assessVitalsAnomalies(params.vitals.metrics) : null;
+  const combinedText = `${params.carePackage.summaryPlain} ${params.letterText ?? ""} ${params.question}`;
+  const citations: SourceCitation[] = [
+    {
+      label: `Visit summary (${params.carePackage.visitDate})`,
+      type: "visit_summary",
+    },
+  ];
+  if (params.carePackage.medications.length > 0) {
+    citations.push({ label: "Confirmed medication list", type: "medication_list" });
+  }
+  if (params.letterText?.trim()) {
+    citations.push({ label: "Clinic letter / lab report", type: "clinic_letter" });
+  }
+  if (params.vitals) {
+    citations.push({ label: "Wearable vitals", type: "vitals" });
+  }
+  citations.push(...getClinicalGuidelineCitations(combinedText).slice(0, 2));
 
   const mode = params.strictOfflineOnly
     ? InferenceMode.ONLY_ON_DEVICE
@@ -584,7 +767,12 @@ export async function answerPatientVoiceQuestion(params: {
         inCloudParams: { model: CLOUD_FALLBACK_MODEL },
       });
 
-      const prompt = `Peonies NHS care assistant. Reply in ${langMeta.label} in 2 short spoken sentences using ONLY this verified care card. If unknown, say so and advise asking the GP or pharmacist.
+      const recentHistory = (params.history ?? []).slice(-4);
+      const scrubbedLetter = params.letterText?.trim()
+        ? scrubPiiDeterministic(params.letterText).scrubbedText.slice(0, 1400)
+        : "";
+
+      const prompt = `Peonies NHS care assistant. STRICT CLINICAL BOUNDARY: Only explain diagnoses, results, and treatments already documented in the patient's records below. NEVER diagnose new conditions or recommend unprescribed medicines or dose changes. Reply in ${langMeta.label} in 2–3 clear sentences and mention which record (visit summary, medication list, clinic letter, or vitals) supports your answer. If the answer is not in the records, say so and advise asking their GP or pharmacist.
 
 Care Card:
 ${JSON.stringify({
@@ -598,6 +786,9 @@ ${JSON.stringify({
     warnings: m.warnings,
   })),
 })}
+${scrubbedLetter ? `\nClinic Letter / Labs:\n${scrubbedLetter}` : ""}
+${params.vitals ? `\nRecent Wearable Vitals: ${JSON.stringify(params.vitals.metrics)} (${vitalsReport?.summary ?? ""})` : ""}
+${recentHistory.length > 0 ? `\nPrevious Q&A:\n${recentHistory.map((h) => `Q: ${h.question}\nA: ${h.answer}`).join("\n")}` : ""}
 
 Question: ${params.question}`;
 
@@ -610,6 +801,7 @@ Question: ${params.question}`;
       return {
         redFlag,
         answer: result.response.text().trim(),
+        citations,
         meta: {
           inferenceSource: src,
           modelLabel: src === "ON_DEVICE" ? "On-device Nano" : CLOUD_FALLBACK_MODEL,
@@ -618,7 +810,7 @@ Question: ${params.question}`;
       };
     }
   } catch {
-    // Dynamic grounded fallback strictly over params.carePackage
+    // Dynamic grounded fallback strictly over params.carePackage + vitals + glossary
   }
 
   const q = params.question.toLowerCase();
@@ -627,10 +819,23 @@ Question: ${params.question}`;
       q.includes(m.genericName.toLowerCase()) ||
       m.brandNames.some((b) => q.includes(b.toLowerCase()))
   );
+  const glossaryHits = extractClinicalGlossary(`${params.question} ${params.letterText ?? ""}`);
+  const matchedGlossary = glossaryHits.find(
+    (g) =>
+      q.includes(g.clinicalTerm.toLowerCase().split(" ")[0]) ||
+      (q.includes("mean") && g.clinicalTerm.length > 0)
+  );
 
   let answer = params.carePackage.summaryPlain;
   if (matchedMed) {
-    answer = `${matchedMed.genericName} ${matchedMed.strengthMg}${matchedMed.strengthUnit}: ${matchedMed.dosageInstructions} Scheduled at ${matchedMed.scheduleTimes.join(", ")}.`;
+    answer = `From your confirmed medication list — ${matchedMed.genericName} ${matchedMed.strengthMg}${matchedMed.strengthUnit}: ${matchedMed.dosageInstructions} Scheduled at ${matchedMed.scheduleTimes.join(", ")}.`;
+  } else if (
+    params.vitals &&
+    /\b(blood pressure|bp|heart rate|pulse|oxygen|spo2|vitals|watch|trend)\b/i.test(q)
+  ) {
+    answer = `From your wearable vitals: BP ${params.vitals.metrics.avgSystolicMmHg ?? "--"}/${params.vitals.metrics.avgDiastolicMmHg ?? "--"} mmHg, resting HR ${params.vitals.metrics.restingHeartRateBpm ?? "--"} bpm, SpO2 ${params.vitals.metrics.minSpo2Pct ?? "--"}%. ${vitalsReport?.summary ?? ""}`;
+  } else if (matchedGlossary) {
+    answer = `${matchedGlossary.clinicalTerm} means: ${matchedGlossary.plainMeaning} (${matchedGlossary.source ?? "NHS guidance"}).`;
   } else if (
     (q.includes("tablet") || q.includes("medicine") || q.includes("dose")) &&
     params.carePackage.medications.length > 0
@@ -646,6 +851,7 @@ Question: ${params.question}`;
   return {
     redFlag,
     answer,
+    citations,
     meta: {
       inferenceSource: "ON_DEVICE",
       modelLabel: "Grounded care card",

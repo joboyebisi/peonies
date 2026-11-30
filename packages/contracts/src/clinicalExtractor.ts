@@ -1,8 +1,10 @@
 import type {
   ClinicalBookmark,
+  ClinicalTermExplanation,
   EvidenceLink,
   MedicationInstruction,
   SoapDraft,
+  SourceCitation,
   VitalsSnapshot,
 } from "./types.js";
 
@@ -256,4 +258,141 @@ export function buildDynamicClinicalExtraction(params: {
       "Which over-the-counter pain or cold medicines are safe alongside my plan?",
     ],
   };
+}
+
+const NHS_CLINICAL_GLOSSARY: Array<{
+  pattern: RegExp;
+  clinicalTerm: string;
+  plainMeaning: string;
+  source: string;
+}> = [
+  {
+    pattern: /\b(paroxysmal\s+atrial\s+fibrillation|atrial\s+fibrillation|\bAF\b)\b/i,
+    clinicalTerm: "Paroxysmal atrial fibrillation (AF)",
+    plainMeaning: "An irregular, sometimes fast heartbeat that comes and goes in episodes.",
+    source: "NHS A-Z / NICE NG196",
+  },
+  {
+    pattern: /\bCHA2?DS2[- ]?VASc\b/i,
+    clinicalTerm: "CHA₂DS₂-VASc score",
+    plainMeaning: "A simple risk score doctors use to decide whether a blood thinner helps prevent stroke.",
+    source: "NICE NG196",
+  },
+  {
+    pattern: /\b(oral\s+anticoagulation|anticoagulant|apixaban|rivaroxaban|warfarin)\b/i,
+    clinicalTerm: "Oral anticoagulation (blood thinner)",
+    plainMeaning: "Daily medicine that helps prevent dangerous blood clots and lowers stroke risk.",
+    source: "NHS BNF",
+  },
+  {
+    pattern: /\b(essential\s+hypertension|hypertension|sphygmomanometry)\b/i,
+    clinicalTerm: "Hypertension / Sphygmomanometry",
+    plainMeaning: "Persistently high blood pressure measured using an upper-arm cuff monitor.",
+    source: "NICE NG136",
+  },
+  {
+    pattern: /\b(modified[- ]release|\bMR\b|\bXL\b)\b/i,
+    clinicalTerm: "Modified-release (MR / XL)",
+    plainMeaning: "A tablet designed to release medicine slowly over many hours — swallow whole, do not crush.",
+    source: "NHS BNF",
+  },
+  {
+    pattern: /\b(U&Es|urea\s+and\s+electrolytes|eGFR|renal\s+profile)\b/i,
+    clinicalTerm: "Renal profile (U&Es / eGFR)",
+    plainMeaning: "A routine blood test checking how well your kidneys are working and your salt/potassium levels.",
+    source: "NHS Lab Tests",
+  },
+  {
+    pattern: /\b(HbA1c)\b/i,
+    clinicalTerm: "HbA1c",
+    plainMeaning: "A blood test showing your average blood sugar level over the past 2 to 3 months.",
+    source: "NICE NG28",
+  },
+  {
+    pattern: /\b(NSAIDs?|non[- ]steroidal)\b/i,
+    clinicalTerm: "NSAIDs (e.g., Ibuprofen, Naproxen)",
+    plainMeaning: "Anti-inflammatory painkillers that can irritate the stomach lining and strain kidneys when mixed with certain prescriptions.",
+    source: "NHS BNF",
+  },
+  {
+    pattern: /\b(dyspnoea|dyspnea)\b/i,
+    clinicalTerm: "Dyspnoea",
+    plainMeaning: "Shortness of breath or difficulty catching your breath.",
+    source: "NHS Clinical Terms",
+  },
+  {
+    pattern: /\b(syncope|presyncope)\b/i,
+    clinicalTerm: "Syncope",
+    plainMeaning: "A brief fainting spell or feeling like you might black out.",
+    source: "NHS Clinical Terms",
+  },
+  {
+    pattern: /\b(prophylaxis)\b/i,
+    clinicalTerm: "Prophylaxis",
+    plainMeaning: "Preventive treatment taken to stop a medical problem before it happens.",
+    source: "NHS Clinical Terms",
+  },
+  {
+    pattern: /\b(BD|twice\s+daily)\b/,
+    clinicalTerm: "BD (Twice daily)",
+    plainMeaning: "Take one dose in the morning and one dose in the evening, about 12 hours apart.",
+    source: "NHS Prescribing",
+  },
+];
+
+/**
+ * Deterministically pairs original clinical terminology from a letter or visit summary
+ * alongside plain-language explanations for patient clarity & accuracy.
+ */
+export function extractClinicalGlossary(text: string): ClinicalTermExplanation[] {
+  const seen = new Set<string>();
+  const matches: ClinicalTermExplanation[] = [];
+  for (const item of NHS_CLINICAL_GLOSSARY) {
+    if (item.pattern.test(text) && !seen.has(item.clinicalTerm)) {
+      seen.add(item.clinicalTerm);
+      matches.push({
+        clinicalTerm: item.clinicalTerm,
+        plainMeaning: item.plainMeaning,
+        source: item.source,
+      });
+    }
+  }
+  return matches.slice(0, 8);
+}
+
+/**
+ * Maps active clinical terms/medications in patient records to established
+ * UK NICE / NHS BNF reference guidelines for transparent traceability.
+ */
+export function getClinicalGuidelineCitations(text: string): SourceCitation[] {
+  const refs: SourceCitation[] = [];
+  if (/\b(atrial\s+fibrillation|\bAF\b|apixaban|rivaroxaban|warfarin|CHA2DS2)\b/i.test(text)) {
+    refs.push({
+      label: "NICE NG196 — Atrial fibrillation management",
+      type: "guideline",
+      excerpt: "Anticoagulation stroke prevention & bleeding-risk counselling.",
+    });
+  }
+  if (/\b(hypertension|blood\s+pressure|ramipril|amlodipine|bisoprolol|148\/92)\b/i.test(text)) {
+    refs.push({
+      label: "NICE NG136 — Hypertension in adults",
+      type: "guideline",
+      excerpt: "Home BP monitoring targets (<135/85 clinic-adjusted) & renal follow-up.",
+    });
+  }
+  if (/\b(diabetes|metformin|hba1c)\b/i.test(text)) {
+    refs.push({
+      label: "NICE NG28 — Type 2 diabetes in adults",
+      type: "guideline",
+      excerpt: "Metformin modified-release dosing with meals & HbA1c review.",
+    });
+  }
+  if (/\b(ibuprofen|naproxen|nsaids?|nurofen)\b/i.test(text)) {
+    refs.push({
+      label: "NHS BNF — NSAID interaction safety",
+      type: "guideline",
+      excerpt: "Avoid OTC NSAIDs alongside oral anticoagulants and ACE inhibitors.",
+    });
+  }
+  return refs;
 }

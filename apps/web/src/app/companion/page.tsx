@@ -4,6 +4,7 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   assessRedFlags,
+  assessVitalsAnomalies,
   evaluateDoseSafety,
   SUPPORTED_LANGUAGES,
   verifyPharmacyScan,
@@ -13,9 +14,11 @@ import {
   type PharmacyScanResult,
   type SideEffectLog,
   type SupportedLanguageCode,
+  type VitalsSnapshot,
 } from "@peonies/contracts";
 import type { User } from "firebase/auth";
 import {
+  Activity,
   AlertOctagon,
   Bell,
   Bookmark,
@@ -23,6 +26,7 @@ import {
   Check,
   CheckCircle2,
   FileText,
+  FileUp,
   Globe,
   HeartPulse,
   KeyRound,
@@ -46,10 +50,14 @@ import {
   getStoredSessionCode,
   loadActiveCarePackage,
   loadAdherenceLogs,
+  loadCheckedQuestions,
   loadSideEffects,
+  loadVitalsSnapshot,
   patchLiveSession,
   publishDevicePresence,
   saveActiveCarePackage,
+  saveCheckedQuestions,
+  saveVitalsSnapshot,
   setStoredSessionCode,
   subscribeIncomingPatientSessions,
   subscribeLiveSession,
@@ -58,6 +66,7 @@ import {
 } from "@/lib/careStore";
 import {
   answerPatientVoiceQuestion,
+  extractClinicalDocumentText,
   scrubPiiHybrid,
   simplifyAndTranslateLetter,
   speakTextHybrid,
@@ -82,6 +91,7 @@ function PatientCompanionInner({ user }: { user: User }) {
   const [banner, setBanner] = useState<string | null>(null);
 
   // Remote Paired Recording OR Solo Patient Recording
+  const [soloConsentConfirmed, setSoloConsentConfirmed] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [micStream, setMicStream] = useState<MediaStream | null>(null);
   const [liveSpokenText, setLiveSpokenText] = useState("");
@@ -89,17 +99,26 @@ function PatientCompanionInner({ user }: { user: User }) {
   const chunksRef = useRef<Blob[]>([]);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
 
-  // NHS Letter Simplifier
+  // NHS Letter / Lab PDF Simplifier
   const [letterText, setLetterText] = useState("");
   const [letterResult, setLetterResult] = useState<SimplifiedLetterOutput | null>(null);
   const [isSimplifying, setIsSimplifying] = useState(false);
+  const [isExtractingDoc, setIsExtractingDoc] = useState(false);
   const [checkedQuestions, setCheckedQuestions] = useState<Record<number, boolean>>({});
+  const docInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Voice Q&A
+  // Multi-Turn Grounded Voice Q&A
   const [voiceInput, setVoiceInput] = useState("");
   const [isListening, setIsListening] = useState(false);
-  const [qaOutput, setQaOutput] = useState<VoiceQaOutput | null>(null);
+  const [qaThread, setQaThread] = useState<Array<{ id: string; question: string; output: VoiceQaOutput }>>([]);
   const [isAnswering, setIsAnswering] = useState(false);
+
+  // Wearable Vitals & Longitudinal Trend Triage
+  const [vitalsSnapshot, setVitalsSnapshot] = useState<VitalsSnapshot | null>(null);
+  const [sysInput, setSysInput] = useState("138");
+  const [diaInput, setDiaInput] = useState("86");
+  const [hrInput, setHrInput] = useState("74");
+  const [spo2Input, setSpo2Input] = useState("97");
 
   // Pharmacy Verifier
   const [barcodeInput, setBarcodeInput] = useState("");
@@ -130,6 +149,15 @@ function PatientCompanionInner({ user }: { user: User }) {
     setCarePackage(loadActiveCarePackage());
     setAdherenceLogs(loadAdherenceLogs());
     setSideEffects(loadSideEffects());
+    setCheckedQuestions(loadCheckedQuestions());
+    const storedVitals = loadVitalsSnapshot();
+    if (storedVitals) {
+      setVitalsSnapshot(storedVitals);
+      if (storedVitals.metrics.avgSystolicMmHg) setSysInput(String(storedVitals.metrics.avgSystolicMmHg));
+      if (storedVitals.metrics.avgDiastolicMmHg) setDiaInput(String(storedVitals.metrics.avgDiastolicMmHg));
+      if (storedVitals.metrics.restingHeartRateBpm) setHrInput(String(storedVitals.metrics.restingHeartRateBpm));
+      if (storedVitals.metrics.minSpo2Pct) setSpo2Input(String(storedVitals.metrics.minSpo2Pct));
+    }
 
     const fromUrl = (searchParams.get("pair") || searchParams.get("session"))
       ?.trim()
@@ -375,6 +403,21 @@ function PatientCompanionInner({ user }: { user: User }) {
     setBanner("Bookmark synced");
   };
 
+  const handleDocumentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsExtractingDoc(true);
+    const out = await extractClinicalDocumentText(file);
+    setIsExtractingDoc(false);
+    if (out.text) {
+      setLetterText(out.text);
+      setBanner(`Loaded ${file.name} (${out.meta.modelLabel})`);
+    } else if (out.error) {
+      setBanner(out.error);
+    }
+    e.target.value = "";
+  };
+
   const handleSimplify = async () => {
     if (!letterText.trim()) return;
     setIsSimplifying(true);
@@ -382,9 +425,38 @@ function PatientCompanionInner({ user }: { user: User }) {
       letterText,
       targetLanguage: language,
       strictOfflineOnly: strictOfflineLock,
+      vitals: vitalsSnapshot ?? undefined,
     });
     setLetterResult(res);
     setIsSimplifying(false);
+  };
+
+  const saveAndOptionallyShareVitals = async (shareWithClinician: boolean) => {
+    const nowIso = new Date().toISOString();
+    const snap: VitalsSnapshot = {
+      id: `vitals-${user.uid}`,
+      patientUid: user.uid,
+      periodStart: new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10),
+      periodEnd: nowIso.slice(0, 10),
+      sourceDevices: ["Wear OS / Home Monitor"],
+      metrics: {
+        avgSystolicMmHg: Number(sysInput) || undefined,
+        avgDiastolicMmHg: Number(diaInput) || undefined,
+        restingHeartRateBpm: Number(hrInput) || undefined,
+        minSpo2Pct: Number(spo2Input) || undefined,
+      },
+      ...(shareWithClinician && liveSession?.clinicianUid
+        ? { sharedWithClinicianUid: liveSession.clinicianUid, sharedAt: nowIso }
+        : {}),
+    };
+    const saved = await saveVitalsSnapshot(snap);
+    setVitalsSnapshot(saved);
+    if (shareWithClinician && sessionCode) {
+      await patchLiveSession(sessionCode, { patientVitals: saved });
+      setBanner("Vitals snapshot shared with paired clinician");
+    } else {
+      setBanner("Wearable vitals saved locally");
+    }
   };
 
   const startVoiceMic = () => {
@@ -431,8 +503,12 @@ function PatientCompanionInner({ user }: { user: User }) {
       carePackage,
       targetLanguage: language,
       strictOfflineOnly: strictOfflineLock,
+      letterText,
+      vitals: vitalsSnapshot,
+      history: qaThread.slice(0, 4).map((t) => ({ question: t.question, answer: t.output.answer })),
     });
-    setQaOutput(out);
+    setQaThread((prev) => [{ id: `qa-${Date.now()}`, question: q, output: out }, ...prev].slice(0, 10));
+    setVoiceInput("");
     setIsAnswering(false);
     speak(out.answer);
   };
@@ -644,14 +720,31 @@ function PatientCompanionInner({ user }: { user: User }) {
         </div>
 
         {!isRecording && (
-          <button
-            type="button"
-            onClick={() => startDeviceAudioCapture(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--peony-accent)] px-3.5 py-1.5 text-sm font-semibold text-white"
-          >
-            <Mic className="h-4 w-4" />
-            <span>Record solo visit</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--peony-muted)]">
+              <input
+                type="checkbox"
+                checked={soloConsentConfirmed}
+                onChange={(e) => setSoloConsentConfirmed(e.target.checked)}
+                className="h-3.5 w-3.5 rounded accent-[var(--peony-accent)]"
+              />
+              <span>Clinician consent confirmed</span>
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                if (!soloConsentConfirmed) {
+                  setBanner("Confirm clinician consent before recording");
+                  return;
+                }
+                startDeviceAudioCapture(false);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--peony-accent)] px-3.5 py-1.5 text-sm font-semibold text-white"
+            >
+              <Mic className="h-4 w-4" />
+              <span>Record solo visit</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -738,14 +831,32 @@ function PatientCompanionInner({ user }: { user: User }) {
           )}
 
           <section className="space-y-4 rounded-2xl border border-[var(--peony-border)] bg-white p-6">
-            <h2 className="text-base font-semibold text-[var(--peony-ink)]">
-              Simplify NHS letter
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-[var(--peony-ink)]">
+                Simplify NHS letter or lab report
+              </h2>
+              <button
+                type="button"
+                disabled={isExtractingDoc}
+                onClick={() => docInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--peony-border)] bg-[var(--peony-canvas)] px-3 py-1.5 text-xs font-semibold text-[var(--peony-ink)] hover:border-[var(--peony-accent)] disabled:opacity-50"
+              >
+                <FileUp className="h-3.5 w-3.5 text-[var(--peony-accent)]" />
+                <span>{isExtractingDoc ? "Reading..." : "Upload PDF / lab"}</span>
+              </button>
+              <input
+                ref={docInputRef}
+                type="file"
+                accept=".txt,.md,.pdf,image/*"
+                onChange={handleDocumentUpload}
+                className="hidden"
+              />
+            </div>
             <textarea
               rows={4}
               value={letterText}
               onChange={(e) => setLetterText(e.target.value)}
-              placeholder="Paste a clinic letter to simplify, translate, and generate doctor questions..."
+              placeholder="Paste or upload an NHS clinic letter, discharge summary, or lab report..."
               className="w-full rounded-xl border border-[var(--peony-border)] bg-[var(--peony-canvas)] p-3.5 text-sm focus:border-[var(--peony-accent)] focus:outline-none"
             />
             <button
@@ -772,6 +883,30 @@ function PatientCompanionInner({ user }: { user: User }) {
                   </button>
                 </div>
                 <p className="text-sm leading-relaxed">{letterResult.translatedSummary}</p>
+
+                {letterResult.clinicalTerms.length > 0 && (
+                  <div className="space-y-2 border-t border-[var(--peony-border)] pt-3">
+                    <h3 className="text-sm font-semibold text-[var(--peony-ink)]">
+                      Clinical terms explained
+                    </h3>
+                    <div className="divide-y divide-[var(--peony-border)] rounded-xl border border-[var(--peony-border)] bg-[var(--peony-canvas)]">
+                      {letterResult.clinicalTerms.map((term) => (
+                        <div
+                          key={term.clinicalTerm}
+                          className="grid gap-1 px-3.5 py-2.5 text-sm sm:grid-cols-12 sm:gap-3"
+                        >
+                          <span className="font-semibold text-[var(--peony-ink)] sm:col-span-5">
+                            {term.clinicalTerm}
+                          </span>
+                          <span className="text-[var(--peony-muted)] sm:col-span-7">
+                            {term.plainMeaning}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="space-y-2 pt-2">
                   <h3 className="text-sm font-semibold">Questions for your doctor</h3>
                   {letterResult.preVisitQuestions.map((q, idx) => (
@@ -780,7 +915,11 @@ function PatientCompanionInner({ user }: { user: User }) {
                         type="checkbox"
                         checked={Boolean(checkedQuestions[idx])}
                         onChange={() =>
-                          setCheckedQuestions((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                          setCheckedQuestions((prev) => {
+                            const next = { ...prev, [idx]: !prev[idx] };
+                            saveCheckedQuestions(next);
+                            return next;
+                          })
                         }
                         className="mt-1 h-4 w-4 rounded accent-[var(--peony-accent)]"
                       />
@@ -790,6 +929,12 @@ function PatientCompanionInner({ user }: { user: User }) {
                     </label>
                   ))}
                 </div>
+
+                {letterResult.citations.length > 0 && (
+                  <p className="border-t border-[var(--peony-border)] pt-2.5 text-xs text-[var(--peony-muted)]">
+                    Sources: {letterResult.citations.map((c) => c.label).join(" · ")}
+                  </p>
+                )}
               </div>
             )}
           </section>
@@ -831,43 +976,64 @@ function PatientCompanionInner({ user }: { user: User }) {
             </button>
           </div>
 
-          {qaOutput && (
-            <div
-              className={`space-y-3 rounded-xl p-4 ${
-                qaOutput.redFlag.level === "EMERGENCY_999"
-                  ? "bg-red-50 text-red-950 ring-1 ring-red-300"
-                  : qaOutput.redFlag.level === "URGENT_111"
-                    ? "bg-amber-50 text-amber-950 ring-1 ring-amber-300"
-                    : "bg-[var(--peony-tint)] text-[var(--peony-ink)]"
-              }`}
-            >
-              {qaOutput.redFlag.level !== "NONE" && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-sm font-bold text-red-700">
-                    <AlertOctagon className="h-5 w-5" />
-                    <span>{qaOutput.redFlag.headline}</span>
-                  </span>
-                  <a
-                    href={`tel:${qaOutput.redFlag.callNumber}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-sm font-semibold text-white"
-                  >
-                    <PhoneCall className="h-4 w-4" />
-                    <span>Call {qaOutput.redFlag.callNumber}</span>
-                  </a>
-                </div>
-              )}
-              <p className="text-sm leading-relaxed">{qaOutput.answer}</p>
-              <div className="flex items-center justify-between text-xs text-[var(--peony-muted)]">
-                <span>{qaOutput.meta.modelLabel}</span>
-                <button
-                  type="button"
-                  onClick={() => speak(qaOutput.answer)}
-                  className="inline-flex items-center gap-1 font-medium text-[var(--peony-accent)]"
+          {qaThread.length > 0 && (
+            <div className="space-y-3">
+              {qaThread.map(({ id, question, output }) => (
+                <div
+                  key={id}
+                  className={`space-y-2.5 rounded-xl p-4 ${
+                    output.redFlag.level === "EMERGENCY_999"
+                      ? "bg-red-50 text-red-950 ring-1 ring-red-300"
+                      : output.redFlag.level === "URGENT_111" || output.nonDiagnosticBoundaryTriggered
+                        ? "bg-amber-50 text-amber-950 ring-1 ring-amber-300"
+                        : "bg-[var(--peony-tint)] text-[var(--peony-ink)]"
+                  }`}
                 >
-                  <Volume2 className="h-3.5 w-3.5" />
-                  <span>Replay</span>
-                </button>
-              </div>
+                  <p className="text-xs font-semibold opacity-75">You: {question}</p>
+
+                  {output.redFlag.level !== "NONE" && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-sm font-bold text-red-700">
+                        <AlertOctagon className="h-5 w-5" />
+                        <span>{output.redFlag.headline}</span>
+                      </span>
+                      <a
+                        href={`tel:${output.redFlag.callNumber}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-sm font-semibold text-white"
+                      >
+                        <PhoneCall className="h-4 w-4" />
+                        <span>Call {output.redFlag.callNumber}</span>
+                      </a>
+                    </div>
+                  )}
+
+                  {output.nonDiagnosticBoundaryTriggered && (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-800">
+                      <ShieldAlert className="h-4 w-4" />
+                      <span>Non-diagnostic clinical boundary</span>
+                    </span>
+                  )}
+
+                  <p className="text-sm leading-relaxed">{output.answer}</p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/10 pt-2 text-xs text-[var(--peony-muted)]">
+                    <span>
+                      {output.meta.modelLabel}
+                      {output.citations.length > 0
+                        ? ` · Sources: ${output.citations.map((c) => c.label).join(", ")}`
+                        : ""}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => speak(output.answer)}
+                      className="inline-flex items-center gap-1 font-medium text-[var(--peony-accent)]"
+                    >
+                      <Volume2 className="h-3.5 w-3.5" />
+                      <span>Replay</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </section>
@@ -1132,6 +1298,90 @@ function PatientCompanionInner({ user }: { user: User }) {
                   ))}
                 </ul>
               )}
+            </section>
+
+            <section className="space-y-3 rounded-2xl border border-[var(--peony-border)] bg-white p-5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--peony-ink)]">
+                <Activity className="h-4 w-4 text-[var(--peony-accent)]" />
+                <span>Wearable vitals &amp; trend check</span>
+              </div>
+              <div className="grid grid-cols-4 gap-2 text-xs">
+                <label className="space-y-1">
+                  <span className="text-[var(--peony-muted)]">Sys BP</span>
+                  <input
+                    type="number"
+                    value={sysInput}
+                    onChange={(e) => setSysInput(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--peony-border)] px-2.5 py-1.5 text-sm tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[var(--peony-muted)]">Dia BP</span>
+                  <input
+                    type="number"
+                    value={diaInput}
+                    onChange={(e) => setDiaInput(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--peony-border)] px-2.5 py-1.5 text-sm tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[var(--peony-muted)]">Rest HR</span>
+                  <input
+                    type="number"
+                    value={hrInput}
+                    onChange={(e) => setHrInput(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--peony-border)] px-2.5 py-1.5 text-sm tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[var(--peony-muted)]">SpO2 %</span>
+                  <input
+                    type="number"
+                    value={spo2Input}
+                    onChange={(e) => setSpo2Input(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--peony-border)] px-2.5 py-1.5 text-sm tabular-nums"
+                  />
+                </label>
+              </div>
+
+              {(() => {
+                const liveReport = assessVitalsAnomalies({
+                  avgSystolicMmHg: Number(sysInput) || undefined,
+                  avgDiastolicMmHg: Number(diaInput) || undefined,
+                  restingHeartRateBpm: Number(hrInput) || undefined,
+                  minSpo2Pct: Number(spo2Input) || undefined,
+                });
+                if (liveReport.level === "NORMAL") return null;
+                return (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-xs font-medium ${
+                      liveReport.level === "EMERGENCY_999"
+                        ? "bg-red-50 text-red-900 ring-1 ring-red-200"
+                        : "bg-amber-50 text-amber-900 ring-1 ring-amber-200"
+                    }`}
+                  >
+                    <p className="font-semibold">{liveReport.summary}</p>
+                    {liveReport.alerts[0] && <p className="mt-0.5">{liveReport.alerts[0]}</p>}
+                  </div>
+                );
+              })()}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => saveAndOptionallyShareVitals(false)}
+                  className="rounded-lg border border-[var(--peony-border)] px-3 py-1.5 text-xs font-semibold text-[var(--peony-ink)] hover:bg-[var(--peony-tint)]"
+                >
+                  Save locally
+                </button>
+                <button
+                  type="button"
+                  onClick={() => saveAndOptionallyShareVitals(true)}
+                  className="rounded-lg bg-[var(--peony-accent)] px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Share with clinician
+                </button>
+              </div>
             </section>
           </div>
         </div>

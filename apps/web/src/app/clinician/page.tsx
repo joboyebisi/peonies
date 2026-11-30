@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  assessVitalsAnomalies,
   buildConfirmedFhirBundle,
   SUPPORTED_LANGUAGES,
   type CaptureSource,
@@ -85,6 +86,8 @@ function ClinicianWorkspace({ user }: { user: User }) {
   const [targetDevice, setTargetDevice] = useState<CaptureSource>("wear_os");
 
   // Real Audio Capture, Encrypted Sync & Upload
+  const [consentConfirmed, setConsentConfirmed] = useState(false);
+  const [consentRecordedAt, setConsentRecordedAt] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [micStream, setMicStream] = useState<MediaStream | null>(null);
@@ -244,11 +247,18 @@ function ClinicianWorkspace({ user }: { user: User }) {
   // Trigger Recording on Paired Mobile/Wear OS OR Start Desk Mic locally
   const triggerRecording = async () => {
     if (!sessionCode) return;
+    if (!consentConfirmed) {
+      setToast("Confirm patient consent before starting audio capture");
+      return;
+    }
+    const consentTs = consentRecordedAt ?? new Date().toISOString();
+    setConsentRecordedAt(consentTs);
     if (targetDevice !== "desktop_mic" && liveSession?.patientUid) {
       setRecordingSeconds(0);
       await patchLiveSession(sessionCode, {
         status: "RECORDING",
         targetDevice,
+        consentRecordedAt: consentTs,
       });
       setToast(`Recording command sent to paired ${targetDevice === "wear_os" ? "Wear OS" : "Mobile"}`);
       return;
@@ -421,6 +431,7 @@ function ClinicianWorkspace({ user }: { user: User }) {
       const output = await synthesizeClinicalDraft({
         scrubbedTranscript: piiResult.scrubbedText,
         bookmarks: liveSession?.bookmarks ?? [],
+        vitals: liveSession?.patientVitals ?? undefined,
         clinicianName,
       });
       setSynthesis(output);
@@ -449,13 +460,14 @@ function ClinicianWorkspace({ user }: { user: User }) {
       patientUid: liveSession?.patientUid || undefined,
       status: "PUBLISHED",
       consent: {
-        clinicianConsentAt: nowIso,
-        patientConsentAt: nowIso,
+        clinicianConsentAt: consentRecordedAt ?? nowIso,
+        patientConsentAt: liveSession?.consentRecordedAt ?? consentRecordedAt ?? nowIso,
         initiatedBy: "clinician",
         captureSource: targetDevice,
         consentVersion: "1.0",
         piiFirewallActive: true,
       },
+      attachedVitalsSnapshot: liveSession?.patientVitals ?? undefined,
       captureTelemetry: {
         primarySource: targetDevice,
         durationSec: Math.max(recordingSeconds, 1),
@@ -791,6 +803,30 @@ function ClinicianWorkspace({ user }: { user: User }) {
             </div>
           )
         )}
+
+        {liveSession?.patientVitals && (() => {
+          const v = liveSession.patientVitals.metrics;
+          const report = assessVitalsAnomalies(v);
+          return (
+            <div
+              className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-xs font-medium ${
+                report.level === "EMERGENCY_999"
+                  ? "bg-red-50 text-red-900 ring-1 ring-red-200"
+                  : report.level === "URGENT_111" || report.level === "TREND_REVIEW"
+                    ? "bg-amber-50 text-amber-900 ring-1 ring-amber-200"
+                    : "bg-[var(--peony-canvas)] text-[var(--peony-muted)]"
+              }`}
+            >
+              <span className="tabular-nums">
+                Wearable vitals: BP {v.avgSystolicMmHg ?? "--"}/{v.avgDiastolicMmHg ?? "--"} mmHg ·
+                Resting HR {v.restingHeartRateBpm ?? "--"} bpm · SpO2 {v.minSpo2Pct ?? "--"}%
+              </span>
+              {report.alerts.length > 0 && (
+                <span className="font-semibold">{report.alerts[0]}</span>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Main 2-Column Interactive Workflow */}
@@ -838,6 +874,19 @@ function ClinicianWorkspace({ user }: { user: User }) {
                 </button>
               ))}
             </div>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--peony-muted)]">
+              <input
+                type="checkbox"
+                checked={consentConfirmed}
+                onChange={(e) => {
+                  setConsentConfirmed(e.target.checked);
+                  if (e.target.checked) setConsentRecordedAt(new Date().toISOString());
+                }}
+                className="h-3.5 w-3.5 rounded accent-[var(--peony-accent)]"
+              />
+              <span>Explicit patient consent confirmed for visit audio capture</span>
+            </label>
 
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--peony-canvas)] p-3.5">
               <AudioWaveform stream={micStream} active={anyRecording} />
