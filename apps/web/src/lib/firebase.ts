@@ -19,7 +19,8 @@ import {
   type FirebaseStorage,
 } from "firebase/storage";
 
-export const CLINICIAN_DOMAIN = "@chatpye.com";
+export const CLINICIAN_DOMAINS = ["@chatpye.com", "@google.com", "@devpost.com"] as const;
+export const CLINICIAN_DOMAIN = CLINICIAN_DOMAINS.join(", ");
 
 export interface PeoniesFirebaseServices {
   app: FirebaseApp;
@@ -47,7 +48,8 @@ export function isFirebaseConfigured(): boolean {
 
 export function isClinicianEmail(email: string | null | undefined): boolean {
   if (!email) return false;
-  return email.trim().toLowerCase().endsWith(CLINICIAN_DOMAIN);
+  const normalized = email.trim().toLowerCase();
+  return CLINICIAN_DOMAINS.some((domain) => normalized.endsWith(domain));
 }
 
 export function getFirebaseServices(): PeoniesFirebaseServices | null {

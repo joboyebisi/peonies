@@ -54,7 +54,6 @@ export function AuthGate({
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({
         prompt: "select_account",
-        ...(requiredRole === "clinician" ? { hd: "chatpye.com" } : {}),
       });
       await signInWithPopup(services.auth, provider);
     } catch (err) {
@@ -140,7 +139,7 @@ export function AuthGate({
             required
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder={requiredRole === "clinician" ? "name@chatpye.com" : "Email"}
+            placeholder={requiredRole === "clinician" ? "name@chatpye.com / @google.com / @devpost.com" : "Email"}
             className="w-full rounded-xl border border-[var(--peony-border)] px-3.5 py-2.5 text-sm focus:border-[var(--peony-accent)] focus:outline-none"
           />
           <input

@@ -8,12 +8,12 @@ service cloud.firestore {
         && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
-    // Strict Clinician RBAC: ONLY verified @chatpye.com accounts (or explicit custom clinician claim)
+    // Strict Clinician RBAC: ONLY authorized @chatpye.com, @google.com, or @devpost.com accounts (or explicit custom clinician claim)
     function isClinician() {
       return isSignedIn()
         && (
           (request.auth.token.email is string
-            && request.auth.token.email.lower().matches('.*@chatpye\\.com$'))
+            && request.auth.token.email.lower().matches('.*@(chatpye|google|devpost)\\.com$'))
           || request.auth.token.role == 'clinician'
         );
     }

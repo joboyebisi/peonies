@@ -11,7 +11,7 @@ service firebase.storage {
     function isClinician() {
       return isSignedIn()
         && request.auth.token.email is string
-        && request.auth.token.email.lower().matches('.*@chatpye\\.com$');
+        && request.auth.token.email.lower().matches('.*@(chatpye|google|devpost)\\.com$');
     }
 
     // Client-side AES-256-GCM encrypted consultation audio uploaded from paired devices.

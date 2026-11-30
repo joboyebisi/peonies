@@ -211,7 +211,7 @@ sequenceDiagram
 
 | Role | Allowed Accounts | Authorized Surfaces | Data Isolation |
 | :--- | :--- | :--- | :--- |
-| **Clinician** | Verified `@chatpye.com` (Google or Email) | `/clinician` + `/companion` | Scoped to own `patients`, `encounters`, and bound `clinicianPatientLinks`. Cannot read unlinked patient records. |
+| **Clinician** | Verified `@chatpye.com`, `@google.com`, or `@devpost.com` (Google or Email) | `/clinician` + `/companion` | Scoped to own `patients`, `encounters`, and bound `clinicianPatientLinks`. Cannot read unlinked patient records. |
 | **Patient** | Any **Google** or **Email/Password** account | `/companion`, Android `:app`, Wear OS `:wear` | Blocked from `/clinician` and `encounters/*`. Reads only `PUBLISHED` `carePackages` bound to their `uid`. |
 | **Anonymous** | Disabled (`anonymous: false`) | Blocked everywhere | Mandatory sign-in enforced across UI (`AuthGate`), `firestore.rules`, and `storage.rules`. |
 
