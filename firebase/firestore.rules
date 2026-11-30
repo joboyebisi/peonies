@@ -103,13 +103,18 @@ service cloud.firestore {
 
     // ── Live Multi-Device Pairing & Recording Sessions (Zero Raw PHI) ───────
     match /liveSessions/{sessionCode} {
-      allow read: if isSignedIn() && sessionCode.size() == 6 && (
+      allow get: if isSignedIn() && sessionCode.size() == 6 && (
         resource.data.clinicianUid == request.auth.uid
         || resource.data.patientUid == request.auth.uid
         || (resource.data.patientEmail is string
             && request.auth.token.email is string
             && resource.data.patientEmail.lower() == request.auth.token.email.lower())
         || resource.data.patientUid == null
+      );
+
+      allow list: if isSignedIn() && (
+        resource.data.clinicianUid == request.auth.uid
+        || resource.data.patientUid == request.auth.uid
       );
 
       allow create: if isClinician()
