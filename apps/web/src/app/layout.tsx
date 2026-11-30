@@ -3,10 +3,50 @@ import { PwaRegistrar } from "@/components/PwaRegistrar";
 import { TopNav } from "@/components/TopNav";
 import "./globals.css";
 
+const SITE_URL =
+  process.env.NEXT_PUBLIC_SITE_URL ||
+  "https://peonies-web-416644305334.europe-west2.run.app";
+
 export const metadata: Metadata = {
-  title: "Peonies",
-  description: "Private NHS visit capture, Wear OS reminders, and offline pharmacy safety.",
+  metadataBase: new URL(SITE_URL),
+  applicationName: "Peonies",
+  title: {
+    default: "Peonies — Connected Visit & Care Companion",
+    template: "%s | Peonies",
+  },
+  description:
+    "Private NHS & HIPAA-aligned visit capture, Wear OS medication reminders, and offline pharmacy safety.",
+  keywords: [
+    "Peonies",
+    "NHS Care Companion",
+    "Wear OS",
+    "Pharmacy Verification",
+    "HIPAA Safe Harbor",
+    "Firebase AI Logic",
+  ],
   manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    title: "Peonies",
+    statusBarStyle: "default",
+  },
+  openGraph: {
+    type: "website",
+    siteName: "Peonies",
+    title: "Peonies — Connected Visit & Care Companion",
+    description:
+      "Private visit capture, Wear OS medication reminders, and offline pharmacy safety.",
+    url: SITE_URL,
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Peonies — Connected Visit & Care Companion",
+    description:
+      "Private visit capture, Wear OS medication reminders, and offline pharmacy safety.",
+  },
+  formatDetection: {
+    telephone: false,
+  },
 };
 
 export const viewport: Viewport = {
